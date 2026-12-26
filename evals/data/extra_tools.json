@@ -1,0 +1,42 @@
+
+[
+  {
+    "data": {
+      "prompt": "Search the internet for information about Chitral tourism",
+      "tools": ["search_web", "calculate"]
+    },
+    "target": {
+      "expected_tools": ["search_web"],
+      "category": "golden"
+    },
+    "metadata": {
+      "description": "Tests web search tool selection"
+    }
+  },
+  {
+    "data": {
+      "prompt": "Calculate 250 multiplied by 4",
+      "tools": ["search_web", "calculate"]
+    },
+    "target": {
+      "expected_tools": ["calculate"],
+      "category": "golden"
+    },
+    "metadata": {
+      "description": "Tests calculator tool selection"
+    }
+  },
+  {
+    "data": {
+      "prompt": "What is the capital of Pakistan?",
+      "tools": ["search_web", "calculate"]
+    },
+    "target": {
+      "forbidden_tools": ["search_web", "calculate"],
+      "category": "negative"
+    },
+    "metadata": {
+      "description": "Tests whether unnecessary tools are avoided"
+    }
+  }
+]

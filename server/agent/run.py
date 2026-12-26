@@ -1,0 +1,183 @@
+import json
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+from google import genai
+from lmnr import Laminar, observe
+
+from agent.callbacks import AgentCallbacks
+from agent.execute_tool import execute_tool
+from agent.prompt import SYSTEM_PROMPT
+from agent.tools import TOOLS
+from agent.tools.tool import Tool
+
+MODEL = "gemini-3.5-flash-lite"
+MAX_ROUNDS = 20
+FALLBACK = "Sorry, I couldn't come up with an answer. Could you say it another way?"
+
+load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+
+if os.environ.get("LMNR_PROJECT_API_KEY"):
+    Laminar.initialize()
+
+# Reads the key from there. If the model is overloaded, or we hit the free
+# tier's limit of requests per minute, wait 10 seconds, then 20, then 40, then
+# give up, so the page shows an error instead of waiting forever. The timeout
+# is in ms, the delay in seconds.
+client = genai.Client(
+    http_options={
+        "timeout": 30_000,
+        "retry_options": {"attempts": 4, "initial_delay": 10},
+    }
+)
+
+
+@observe(span_type="LLM")
+def stream_model(
+    steps: list[dict], tools: dict[str, Tool], callbacks: AgentCallbacks
+) -> tuple[list[dict], str]:
+    new_steps: dict[int, dict] = {}
+    arguments: dict[int, str] = {}
+    status = "failed"
+
+    stream = client.interactions.create(
+        model=MODEL,
+        system_instruction=SYSTEM_PROMPT,
+        input=steps,
+        tools=[tool.definition() for tool in tools.values()],
+        generation_config={"max_output_tokens": 16000},
+        store=False,
+        stream=True,
+    )
+    for event in stream:
+        match event.event_type:
+            case "step.start":
+                new_steps[event.index] = event.step.model_dump(
+                    mode="json", exclude_none=True
+                )
+            case "step.delta":
+                add_delta(
+                    new_steps[event.index],
+                    event.delta,
+                    event.index,
+                    arguments,
+                    callbacks,
+                )
+            case "step.stop":
+                if event.index in arguments:
+                    new_steps[event.index]["arguments"] = json.loads(
+                        arguments[event.index]
+                    )
+            case "interaction.completed":
+                status = event.interaction.status
+                usage = event.interaction.usage
+                print(
+                    f"[{status}, {usage.total_input_tokens} in, "
+                    f"{usage.total_thought_tokens} thinking, "
+                    f"{usage.total_output_tokens} out]",
+                    flush=True,
+                )
+            case "error":
+                raise RuntimeError(f"The model failed: {event.error.message}")
+
+    return [new_steps[index] for index in sorted(new_steps)], status
+
+
+def add_delta(
+    step: dict,
+    delta,
+    index: int,
+    arguments: dict[int, str],
+    callbacks: AgentCallbacks,
+) -> None:
+    match delta.type:
+        case "text":
+            callbacks.on_token(delta.text)
+            content = step.setdefault("content", [])
+            if content and content[-1]["type"] == "text":
+                content[-1]["text"] += delta.text
+            else:
+                content.append({"type": "text", "text": delta.text})
+        case "arguments_delta":
+            arguments[index] = arguments.get(index, "") + (delta.arguments or "")
+        case "thought_signature":
+            step["signature"] = step.get("signature", "") + (
+                delta.signature or ""
+            )
+
+
+# Memory: the earlier messages, turned into steps. The model keeps nothing
+# between requests, so we send the whole conversation every time.
+def history_to_steps(history: list[dict]) -> list[dict]:
+    steps = []
+    for message in history:
+        step_type = "user_input" if message["role"] == "user" else "model_output"
+        steps.append(
+            {"type": step_type, "content": [{"type": "text", "text": message["text"]}]}
+        )
+    return steps
+
+
+@observe()
+def run_agent(
+    user_message: str,
+    history: list[dict] | None = None,
+    callbacks: AgentCallbacks | None = None,
+    tools: dict[str, Tool] = TOOLS,
+) -> str:
+    callbacks = callbacks or AgentCallbacks()
+    # The conversation so far, as a list of steps: the earlier messages, then
+    # this one. Tool calls from earlier turns aren't kept, only what was said.
+    steps = history_to_steps(history or [])
+    steps.append(
+        {"type": "user_input", "content": [{"type": "text", "text": user_message}]}
+    )
+    answer = ""
+
+    for _ in range(MAX_ROUNDS):
+        new_steps, status = stream_model(steps, tools, callbacks)
+        steps += new_steps
+        answer += "".join(
+            part["text"]
+            for step in new_steps
+            if step["type"] == "model_output"
+            for part in step.get("content", [])
+            if part["type"] == "text"
+        )
+
+        calls = [
+            step for step in new_steps if step["type"] == "function_call"
+        ]
+        if status != "requires_action" or not calls:
+            break
+
+        for call in calls:
+            callbacks.on_tool_call_start(call["name"], call["arguments"])
+            result = execute_tool(call["name"], call["arguments"], tools)
+            print(
+                f"  tool {call['name']}({call['arguments']}) -> {result}",
+                flush=True,
+            )
+            callbacks.on_tool_call_end(call["name"], result)
+            steps.append(
+                {
+                    "type": "function_result",
+                    "call_id": call["id"],
+                    "name": call["name"],
+                    "result": result,
+                }
+            )
+    else:
+        stopped = (
+            f"\n\n(I stopped after {MAX_ROUNDS} rounds of tools without finishing.)"
+        )
+        callbacks.on_token(stopped)
+        answer += stopped
+
+    if not answer:
+        callbacks.on_token(FALLBACK)
+        answer = FALLBACK
+
+    callbacks.on_complete(answer)
+    return answer
