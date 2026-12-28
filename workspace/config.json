@@ -1,0 +1,5 @@
+{
+    "app_name": "My Agent",
+    "port": 3000,
+    "debug": true
+}

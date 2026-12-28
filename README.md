@@ -1,111 +1,83 @@
 # AI Agent From Scratch
 
-A full-stack, multi-step AI agent built from scratch in Python and React—**with no agent orchestration frameworks**—featuring a custom ReAct-style agent loop, real-time NDJSON streaming, Pydantic-validated tool calling, conversation memory, and automated single-turn and multi-turn LLM-as-judge evaluations.
+A full-stack, multi-step AI agent built from scratch in Python and React—**with no agent orchestration frameworks**—featuring a streaming agent loop, sandboxed file tools, Firecrawl web search and page reading, context-window management, human-in-the-loop approvals, unit tests, and automated single-turn and multi-turn LLM-as-judge evaluations.
 
 ## Key Features
 
-- **Autonomous Multi-Step Agent Loop (`server/agent/run.py`):** Iteratively streams model outputs, executes requested tool calls, appends `function_result` steps matched by `call_id`, and loops until the task is complete (with a `MAX_ROUNDS = 20` safety cap and exponential retry handling).
-- **Real-Time Streaming Architecture:** Decoupled callback system (`AgentCallbacks`) streams Gemini tokens and live tool execution updates (`tool_start`, `tool_end`, `token`, `error`) from a worker thread through a `queue.Queue` as NDJSON (`application/x-ndjson`) to a React 19 UI.
-- **Conversation Memory:** Preserves multi-turn chat context across requests by converting prior user/assistant turns into model steps (`history_to_steps`) while gracefully dropping failed turns.
-- **Schema-Validated Tool System (`server/agent/tools/`):**
-  - `get_weather` — Live weather via Open-Meteo geocoding + forecast APIs with location disambiguation
-  - `search_web` — Grounded web search via Gemini Google Search tool
-  - `calculate` — Safe AST-based arithmetic evaluator (no `eval()`)
-  - `get_date_time` — Timezone-aware local date, weekday, and time
-  - `roll_dice` — Random dice roller for multi-step dependent tool tests
-  - All tool arguments are validated with Pydantic schemas and wrapped in error recovery so tool failures return structured feedback to the model instead of crashing the loop.
-- **Automated Evaluation Suite & Observability (`evals/`):**
-  - **Single-turn tool selection evals** across golden, negative, and secondary (F1) test cases (`file_tools`, `shell_tools`, `extra_tools`).
-  - **Multi-turn whole-task evals** running the real agent loop against injectable mocked tools, graded by deterministic scorers (`tool_order_correct`, `tools_avoided`) plus a structured **LLM-as-judge** (`Verdict` Pydantic schema with high-level reasoning).
-  - Integrated with **Laminar (`lmnr`)** for LLM/tool span tracing and evaluation dashboards (with local fallback when no Laminar key is configured).
+- **Autonomous Multi-Step Agent Loop (`server/agent/run.py`):** Iteratively streams Gemini Interactions API outputs, dispatches validated tool calls, appends `function_result` steps by `call_id`, and loops until done (`MAX_ROUNDS = 20` cap + exponential retry backoff).
+- **Real-Time NDJSON Streaming & Approval Flow (`server/main.py`, `src/App.jsx`):** Runs the agent in a background thread streaming `token`, `tool_start`, `tool_end`, `approval`, and `error` events via `queue.Queue` to a React 19 UI.
+- **Human-in-the-Loop Approvals (`server/agent/execute_tool.py`, `src/App.jsx`):**
+  - Destructive tools (`write_file`, `delete_file`) require explicit **Allow / Deny** approval in the UI before executing, displaying the exact validated arguments in full.
+  - **Fail-closed by default:** missing approval callback, timeout (5 min), or error all deny execution.
+  - Single-use approval IDs (`POST /api/approvals/{id}`) prevent replay/double-click actions.
+- **Context Window Engineering (`server/agent/context.py`):**
+  - Truncates oversized file/web outputs (`MAX_CHARS = 20_000`).
+  - Clears old tool results beyond the token budget while keeping the newest 3 results and preserving `call_id` steps so the agent can re-fetch if needed.
+  - Summarises old conversation history with a dedicated `SUMMARY_PROMPT` while keeping the newest 6 messages intact.
+- **Sandboxed File & Web Tools (`server/agent/tools/`):**
+  - `list_files`, `read_file`, `write_file`, `delete_file` — Strictly sandboxed to `workspace/` via `safe_path()` (blocks path traversal and symlinks escaping the workspace).
+  - `web_search` & `read_page` — Two-step web research via Firecrawl v2 API (5 concise search snippets first, then Markdown scrape only for chosen pages), paired with indirect prompt injection defenses.
+  - `get_date_time` — Timezone-aware local date, weekday, and time.
+- **Automated Tests & LLM-as-Judge Evaluations (`tests/`, `evals/`):**
+  - Unit tests (`pytest`) covering workspace sandboxing, mocked Firecrawl web tools, context clearing/summarisation, and human approval invariants.
+  - Single-turn tool selection evals (`file_tools`, `shell_tools`, `extra_tools`, `web_tools`) and whole-task multi-turn evals with deterministic scorers + structured LLM-as-judge (`Verdict` Pydantic schema) + Laminar (`lmnr`) tracing.
 
 ## Architecture
 
 ```text
 React 19 UI (src/App.jsx)
-   │  POST /api/chat { message, history }
+   │  POST /api/chat { message, history }  ◄── NDJSON stream (tokens, tools, approval cards)
+   │  POST /api/approvals/{id} { approved }
    ▼
-FastAPI Streaming Server (server/main.py)
-   │  Background thread + queue.Queue -> NDJSON stream
+FastAPI Server (server/main.py)
+   │  Background worker thread + queue.Queue + approval wait queue
    ▼
 Agent Loop (server/agent/run.py)
+   ├─► Context Budget (server/agent/context.py: clear_old_results, shorten_history)
    ├─► Gemini Interactions API (stream=True)
-   ├─► execute_tool() + Pydantic validation (server/agent/execute_tool.py)
-   └─► Tools: weather | search_web | calculate | date_time | roll_dice
+   ├─► Approval-Gated Dispatcher (server/agent/execute_tool.py)
+   └─► Tools: files (sandboxed workspace/) | web (Firecrawl) | date_time
 ```
 
 ## Tech Stack
 
 | Layer | Technologies |
 | --- | --- |
-| **Backend & Agent** | Python 3.14+, FastAPI, Pydantic, `google-genai` (Interactions API), `python-dotenv`, `uv` |
-| **Frontend** | React 19, Vite 8, native `fetch` stream reader (`ReadableStream` + NDJSON) |
-| **Evaluations & Tracing** | Laminar (`lmnr`), custom deterministic scorers (accuracy, F1, tool order), structured LLM-as-judge |
-
-## Project Structure
-
-```text
-.
-├── server/
-│   ├── main.py                  # FastAPI /api/chat NDJSON streaming endpoint
-│   └── agent/
-│       ├── run.py               # Multi-round streaming agent loop & history builder
-│       ├── callbacks.py         # Decoupled lifecycle callbacks (token, tool start/end, complete)
-│       ├── execute_tool.py      # Pydantic validation & crash-safe tool dispatcher
-│       ├── prompt.py            # System prompt
-│       └── tools/               # Modular tool definitions (weather, search, calculate, date/time, dice)
-├── src/
-│   ├── App.jsx                  # Streaming chat UI with live tool status & conversation history
-│   └── index.css                # Clean responsive chat layout
-└── evals/
-    ├── executors.py             # Single-turn & multi-turn mock-tool executors
-    ├── evaluators.py            # Deterministic scorers + structured LLM-as-judge
-    ├── run_evals.py             # Concurrent runner (Laminar + local fallback)
-    ├── *_eval.py                # Eval entry points
-    └── data/*.json              # Evaluation datasets
-```
+| **Backend & Agent** | Python 3.14+, FastAPI, Pydantic, `google-genai`, `httpx`, `python-dotenv`, `uv` |
+| **Frontend** | React 19, Vite 8, native `ReadableStream` NDJSON client |
+| **Web Search** | Firecrawl v2 API (`/search`, `/scrape` Markdown) |
+| **Testing & Evals** | `pytest`, Laminar (`lmnr`), deterministic scorers (accuracy, F1, tool order), structured LLM-as-judge |
 
 ## Getting Started
 
 ### Prerequisites
 - [Python 3.14+](https://www.python.org/) and [uv](https://docs.astral.sh/uv/)
 - [Node.js 22.12+](https://nodejs.org/)
-- A [Google Gemini API key](https://aistudio.google.com/apikey)
+- A [Google Gemini API key](https://aistudio.google.com/apikey) and a [Firecrawl API key](https://www.firecrawl.dev/)
 
 ### Setup & Run
 
-1. **Clone the repository**
-   ```bash
-   git clone https://github.com/Shahzaib7f/ai-agent-from-scratch.git
-   cd ai-agent-from-scratch
-   ```
-
-2. **Configure environment variables**
-   ```bash
-   cp .env.example .env
-   ```
-   Add your `GEMINI_API_KEY` (and optionally `LMNR_PROJECT_API_KEY` for Laminar tracing) to `.env`.
-
-3. **Install dependencies**
-   ```bash
-   uv sync
-   npm install
-   ```
-
-4. **Start the backend and frontend together**
-   ```bash
-   npm run dev
-   ```
-   Open [http://localhost:5173](http://localhost:5173) in your browser.
-
-## Running Evaluations
-
-Run the full evaluation suite (single-turn + multi-turn):
 ```bash
-npm run eval
+git clone https://github.com/Shahzaib7f/ai-agent-from-scratch.git
+cd ai-agent-from-scratch
+cp .env.example .env   # add GEMINI_API_KEY and FIRECRAWL_API_KEY
+uv sync
+npm install
+npm run dev
 ```
 
-Run only the multi-turn whole-task evaluations with LLM-as-judge:
+Open [http://localhost:5173](http://localhost:5173) in your browser.
+
+## Tests & Evaluations
+
 ```bash
+# Run unit tests (files, web, context, human approval)
+uv run pytest
+
+# Run all evaluations (single-turn + multi-turn LLM-as-judge)
+npm run eval
+
+# Run targeted eval suites
+npm run eval:web
 npm run eval:multiturn
 ```

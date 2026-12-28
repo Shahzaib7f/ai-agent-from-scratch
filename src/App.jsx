@@ -35,10 +35,151 @@ async function askAgent(message, history, onEvent) {
   if (buffer.trim()) onEvent(JSON.parse(buffer))
 }
 
+function ApprovalCard({ message, onDecide }) {
+  const decided = message.decision !== null
+  return (
+    <div className={`message approval ${message.decision ?? 'pending'}`}>
+      <strong>Allow {message.name}?</strong>
+      <dl className="approval-args">
+        {Object.entries(message.args).map(([key, value]) => (
+          <div key={key}>
+            <dt>{key}</dt>
+            <dd>
+              <pre>{typeof value === 'string' ? value : JSON.stringify(value, null, 2)}</pre>
+            </dd>
+          </div>
+        ))}
+      </dl>
+      {decided ? (
+        <span className="decision">
+          {message.decision === 'allowed' ? 'Allowed' : 'Denied'}
+        </span>
+      ) : (
+        <div className="approval-actions">
+          <button
+            type="button"
+            className="allow"
+            disabled={message.submitting}
+            onClick={() => onDecide(message.approvalId, true)}
+          >
+            Allow
+          </button>
+          <button
+            type="button"
+            className="deny"
+            disabled={message.submitting}
+            onClick={() => onDecide(message.approvalId, false)}
+          >
+            Deny
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export default function App() {
   const [messages, setMessages] = useState([])
   const [draft, setDraft] = useState('')
   const [waiting, setWaiting] = useState(false)
+
+  async function sendApproval(approvalId, approved) {
+    setMessages((current) =>
+      current.map((entry) =>
+        entry.role === 'approval' && entry.approvalId === approvalId
+          ? { ...entry, submitting: true }
+          : entry,
+      ),
+    )
+
+    try {
+      const response = await fetch(`/api/approvals/${approvalId}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ approved }),
+      })
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}))
+        throw new Error(body.detail ?? 'Could not send your answer.')
+      }
+      setMessages((current) =>
+        current.map((entry) =>
+          entry.role === 'approval' && entry.approvalId === approvalId
+            ? {
+                ...entry,
+                submitting: false,
+                decision: approved ? 'allowed' : 'denied',
+              }
+            : entry,
+        ),
+      )
+    } catch (error) {
+      setMessages((current) => [
+        ...current.map((entry) =>
+          entry.role === 'approval' && entry.approvalId === approvalId
+            ? { ...entry, submitting: false }
+            : entry,
+        ),
+        { id: crypto.randomUUID(), role: 'error', text: error.message },
+      ])
+    }
+  }
+
+  function handleEvent(replyId, item) {
+    if (item.type === 'token') {
+      setMessages((current) =>
+        current.map((entry) =>
+          entry.id === replyId
+            ? { ...entry, text: entry.text + item.text }
+            : entry,
+        ),
+      )
+    } else if (item.type === 'tool_start') {
+      setMessages((current) => [
+        ...current,
+        {
+          id: crypto.randomUUID(),
+          role: 'tool',
+          name: item.name,
+          args: item.args,
+          status: 'running',
+        },
+      ])
+    } else if (item.type === 'tool_end') {
+      setMessages((current) => {
+        const index = current.findLastIndex(
+          (entry) =>
+            entry.role === 'tool' &&
+            entry.name === item.name &&
+            entry.status === 'running',
+        )
+        if (index < 0) return current
+        return current.map((entry, entryIndex) =>
+          entryIndex === index
+            ? { ...entry, result: item.result, status: 'done' }
+            : entry,
+        )
+      })
+    } else if (item.type === 'approval') {
+      setMessages((current) => [
+        ...current,
+        {
+          id: crypto.randomUUID(),
+          role: 'approval',
+          approvalId: item.id,
+          name: item.name,
+          args: item.args,
+          decision: null,
+          submitting: false,
+        },
+      ])
+    } else if (item.type === 'error') {
+      setMessages((current) => [
+        ...current,
+        { id: crypto.randomUUID(), role: 'error', text: item.error },
+      ])
+    }
+  }
 
   async function handleSubmit(event) {
     event.preventDefault()
@@ -69,48 +210,7 @@ export default function App() {
     setWaiting(true)
 
     try {
-      await askAgent(message, history, (item) => {
-        if (item.type === 'token') {
-          setMessages((current) =>
-            current.map((entry) =>
-              entry.id === replyId
-                ? { ...entry, text: entry.text + item.text }
-                : entry,
-            ),
-          )
-        } else if (item.type === 'tool_start') {
-          setMessages((current) => [
-            ...current,
-            {
-              id: crypto.randomUUID(),
-              role: 'tool',
-              name: item.name,
-              args: item.args,
-              status: 'running',
-            },
-          ])
-        } else if (item.type === 'tool_end') {
-          setMessages((current) => {
-            const index = current.findLastIndex(
-              (entry) =>
-                entry.role === 'tool' &&
-                entry.name === item.name &&
-                entry.status === 'running',
-            )
-            if (index < 0) return current
-            return current.map((entry, entryIndex) =>
-              entryIndex === index
-                ? { ...entry, result: item.result, status: 'done' }
-                : entry,
-            )
-          })
-        } else if (item.type === 'error') {
-          setMessages((current) => [
-            ...current,
-            { id: crypto.randomUUID(), role: 'error', text: item.error },
-          ])
-        }
-      })
+      await askAgent(message, history, (item) => handleEvent(replyId, item))
     } catch (error) {
       setMessages((current) => [
         ...current,
@@ -129,21 +229,33 @@ export default function App() {
         {messages.length === 0 && (
           <p className="hint">Send a message to start.</p>
         )}
-        {messages.map((message) =>
-          message.role === 'tool' ? (
-            <div key={message.id} className={`message tool ${message.status}`}>
-              <strong>
-                {message.status === 'running' ? 'Using' : 'Used'} {message.name}
-              </strong>
-              <code>{JSON.stringify(message.args)}</code>
-              {message.result && <span>{message.result}</span>}
-            </div>
-          ) : (
+        {messages.map((message) => {
+          if (message.role === 'tool') {
+            return (
+              <div key={message.id} className={`message tool ${message.status}`}>
+                <strong>
+                  {message.status === 'running' ? 'Using' : 'Used'} {message.name}
+                </strong>
+                <code>{JSON.stringify(message.args)}</code>
+                {message.result && <span>{message.result}</span>}
+              </div>
+            )
+          }
+          if (message.role === 'approval') {
+            return (
+              <ApprovalCard
+                key={message.id}
+                message={message}
+                onDecide={sendApproval}
+              />
+            )
+          }
+          return (
             <p key={message.id} className={`message ${message.role}`}>
               {message.text}
             </p>
-          ),
-        )}
+          )
+        })}
         {waiting && <p className="hint">Working…</p>}
       </div>
 

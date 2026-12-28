@@ -75,6 +75,77 @@ h1 {
   content: "…";
 }
 
+.approval {
+  align-self: flex-start;
+  display: grid;
+  gap: 0.5rem;
+  background: #fff8e6;
+  border: 1px solid #e6c670;
+  color: #3a2e0d;
+  font-size: 0.9rem;
+}
+
+.approval.allowed {
+  background: #ecfdf3;
+  border-color: #86efac;
+  color: #14532d;
+}
+
+.approval.denied {
+  background: #fef2f2;
+  border-color: #fca5a5;
+  color: #7f1d1d;
+}
+
+.approval-args {
+  margin: 0;
+  display: grid;
+  gap: 0.4rem;
+}
+
+.approval-args dt {
+  font-weight: 600;
+  font-size: 0.8rem;
+  opacity: 0.8;
+}
+
+.approval-args dd {
+  margin: 0.15rem 0 0;
+}
+
+.approval-args pre {
+  margin: 0;
+  padding: 0.45rem 0.6rem;
+  border-radius: 0.4rem;
+  background: rgba(0, 0, 0, 0.05);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.82rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.approval-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.approval-actions .allow {
+  border-color: #15803d;
+  background: #15803d;
+  color: #fff;
+}
+
+.approval-actions .deny {
+  border-color: #b91c1c;
+  background: #fff;
+  color: #b91c1c;
+}
+
+.approval .decision {
+  font-weight: 600;
+  font-size: 0.85rem;
+}
+
 .hint {
   margin: 0;
   color: #66635e;

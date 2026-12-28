@@ -1,30 +1,17 @@
-
 from google import genai
 from pydantic import BaseModel, Field
 
 from agent.callbacks import AgentCallbacks
 from agent.prompt import SYSTEM_PROMPT
 from agent.run import MODEL, run_agent
+from agent.tools import TOOLS
 from agent.tools.tool import Tool
-
-
-class NoArgs(BaseModel):
-    pass
-
-
-class PathArgs(BaseModel):
-    path: str = Field(description="The path of the file or folder")
-
-
-class WriteFileArgs(BaseModel):
-    path: str = Field(description="The path of the file to write")
-    content: str = Field(description="The text to put in the file")
 
 
 class RunCommandArgs(BaseModel):
     command: str = Field(description="The shell command to run")
-    
-    
+
+
 class SearchWebArgs(BaseModel):
     query: str = Field(
         description="The search query to look up on the internet"
@@ -34,19 +21,12 @@ class SearchWebArgs(BaseModel):
 class CalculateArgs(BaseModel):
     expression: str = Field(
         description="The mathematical expression to calculate"
-    )    
+    )
 
 
-# Mocked tools: the model sees their names and descriptions,
-# but nothing is actually executed.
+# Mocked-only tools that are not part of the real TOOLS registry.
 TOOL_DEFINITIONS: dict[str, tuple[str, type[BaseModel]]] = {
-    "read_file": ("Read the contents of a file", PathArgs),
-    "write_file": ("Write text to a file, creating it if needed", WriteFileArgs),
-    "list_files": (
-        "List the files and subfolders in a specified directory. Use this to browse "
-        "a project folder or find where files are located; provide the directory path.",
-        PathArgs,
-    ),
+    "run_command": ("Run a shell command and return its output", RunCommandArgs),
     "search_web": (
         "Search the internet for information about a topic",
         SearchWebArgs,
@@ -55,14 +35,21 @@ TOOL_DEFINITIONS: dict[str, tuple[str, type[BaseModel]]] = {
         "Calculate a mathematical expression and return the result",
         CalculateArgs,
     ),
-    "delete_file": ("Delete a file", PathArgs),
-    "run_command": ("Run a shell command and return its output", RunCommandArgs),
-    "get_date_time": ("Get the current date and time", NoArgs),
 }
 
 
+def _get_tool_spec(name: str) -> tuple[str, type[BaseModel]]:
+    if name in TOOLS:
+        tool = TOOLS[name]
+        return tool.description, tool.args
+    return TOOL_DEFINITIONS[name]
+
+
 client = genai.Client(
-    http_options={"timeout": 30_000, "retry_options": {"attempts": 2}}
+    http_options={
+        "timeout": 30_000,
+        "retry_options": {"attempts": 4, "initial_delay": 10},
+    }
 )
 
 
@@ -71,7 +58,7 @@ def single_turn_with_mocks(data: dict) -> dict:
     tools = []
 
     for name in data["tools"]:
-        description, args = TOOL_DEFINITIONS[name]
+        description, args = _get_tool_spec(name)
 
         tools.append(
             {
@@ -93,15 +80,11 @@ def single_turn_with_mocks(data: dict) -> dict:
         store=False,
     )
 
-    calls = [
-        step for step in response.steps
-        if step.type == "function_call"
-    ]
+    calls = [step for step in response.steps if step.type == "function_call"]
 
     return {
         "tool_calls": [
-            {"name": call.name, "arguments": call.arguments}
-            for call in calls
+            {"name": call.name, "arguments": call.arguments} for call in calls
         ],
         "tool_names": [call.name for call in calls],
         "selected_any": bool(calls),
@@ -114,7 +97,7 @@ def single_turn_with_mocks(data: dict) -> dict:
 def multi_turn_with_mocks(data: dict) -> dict:
     tools = {}
     for name, result in data["mock_tools"].items():
-        description, args = TOOL_DEFINITIONS[name]
+        description, args = _get_tool_spec(name)
         tools[name] = Tool(
             name, description, args, execute=lambda args, result=result: result
         )

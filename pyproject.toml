@@ -1,11 +1,20 @@
 [project]
 name = "ai-agent-from-scratch"
 version = "1.0.0"
-description = "Streaming multi-step AI agent built from scratch with FastAPI, React, Gemini, tool calling, memory, and LLM-as-judge evaluations"
+description = "Streaming multi-step AI agent built from scratch with FastAPI, React, Gemini, sandboxed file tools, Firecrawl web search, context management, human-in-the-loop approvals, and LLM-as-judge evaluations"
 requires-python = ">=3.14"
 dependencies = [
     "fastapi[standard]>=0.168.1",
     "google-genai>=3.9.0",
+    "httpx>=0.29.0",
     "lmnr>=0.9.6",
     "python-dotenv>=1.2.4",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+[tool.pytest.ini_options]
+pythonpath = ["server"]
+testpaths = ["tests"]
